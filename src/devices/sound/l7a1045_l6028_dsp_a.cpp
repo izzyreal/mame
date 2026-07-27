@@ -97,12 +97,14 @@
             volume by 1 sample per sample)
 
     5  ----------------   cccccccccccccccc   ----------------
-        c = lowpass filter cutoff frequency (16 bit, 0xffff = the Nyquist frequency)
+        c = initial lowpass filter coefficient.  The effective Q15
+            coefficient is (2 * c) + 1.
 
     6  ----------------   ccccccccccccRRRR   rrrrrrrrrrrrrrrr]
-        c = filter cutoff frequency target bits 15-4
+        c = filter coefficient target bits 15-4 in Q15 format
         R = filter resonance (4 bits, 0 = 1.0, 0xf = 0.0)
-        r = filter cutoff frequency envelope rate in 8.8 fixed point
+        r = signed filter coefficient envelope rate.  Each output sample
+            multiplies the current coefficient by 1 + r / 2^19.
 
     7  ----------------   vvvvvvvveeeedddd   llllllllrrrrrrrr left/right volume
         e = delay effect parameters, unknown encoding
@@ -169,6 +171,9 @@ enum
 
 static constexpr int CONTROL_DMA_START      = 6;
 static constexpr int CONTROL_KEY_ON         = 8;
+static constexpr unsigned FILTER_RATE_FRACTION_BITS = 19;
+static constexpr unsigned FILTER_COEFFICIENT_FRACTION_BITS = 24;
+static constexpr unsigned FILTER_STATE_FRACTION_BITS = 2;
 
 DEFINE_DEVICE_TYPE(L7A1045, l7a1045_sound_device, "l7a1045", "L7A1045 L6028 DSP-A")
 
@@ -235,7 +240,6 @@ void l7a1045_sound_device::device_start()
 	save_item(STRUCT_MEMBER(m_voice, flt_freq));
 	save_item(STRUCT_MEMBER(m_voice, flt_target));
 	save_item(STRUCT_MEMBER(m_voice, flt_step));
-	save_item(STRUCT_MEMBER(m_voice, flt_pos));
 	save_item(STRUCT_MEMBER(m_voice, flt_resonance));
 	save_item(STRUCT_MEMBER(m_voice, b));
 	save_item(STRUCT_MEMBER(m_voice, l));
@@ -322,21 +326,22 @@ void l7a1045_sound_device::sound_stream_update(sound_stream &stream)
 				}
 				vptr->env_pos &= 0xff;
 
-				// filter envelope processing
-				vptr->flt_pos += vptr->flt_step;
-				const int flt_steps = ((uint32_t)vptr->flt_pos / 0x100);
-				if (flt_steps > 0)
+				// The filter coefficient envelope is multiplicative.  Keep
+				// additional fractional bits because small rates can take
+				// many samples to move by one Q15 unit.
+				if (vptr->flt_step != 0)
 				{
-					if (vptr->flt_freq < vptr->flt_target)
+					const s64 factor = (s64(1) << FILTER_RATE_FRACTION_BITS) + vptr->flt_step;
+					const s64 next = (vptr->flt_freq * factor) >> FILTER_RATE_FRACTION_BITS;
+					if (vptr->flt_step > 0)
 					{
-						vptr->flt_freq += std::min(flt_steps, (vptr->flt_target - vptr->flt_freq));
+						vptr->flt_freq = std::min(next, vptr->flt_target);
 					}
-					else if (vptr->flt_freq > vptr->flt_target)
+					else
 					{
-						vptr->flt_freq -= std::min(flt_steps, (vptr->flt_freq - vptr->flt_target));
+						vptr->flt_freq = std::max(next, vptr->flt_target);
 					}
 				}
-				vptr->flt_pos &= 0xff;
 
 				// low pass filter processing using a chamberlin configuration
 				// q is 0..1 where 1 is normal and 0 is self-resonating
@@ -348,11 +353,12 @@ void l7a1045_sound_device::sound_stream_update(sound_stream &stream)
 				//    y0 = L'
 				// (fwiw, if you want notch it's H' + L)
 
-				const int32_t h = sample - vptr->l - vptr->b + ((vptr->flt_resonance * vptr->b) >> 4);
-				vptr->b += (vptr->flt_freq * h) >> 15;
-				vptr->l += (vptr->flt_freq * vptr->b) >> 15;
+				const s64 h = (s64(sample) << FILTER_STATE_FRACTION_BITS) - vptr->l - vptr->b
+						+ (s64(vptr->flt_resonance) * vptr->b) / 16;
+				vptr->b += (vptr->flt_freq * h) >> (15 + FILTER_COEFFICIENT_FRACTION_BITS);
+				vptr->l += (vptr->flt_freq * vptr->b) >> (15 + FILTER_COEFFICIENT_FRACTION_BITS);
 
-				const int32_t fout = vptr->l;
+				const int32_t fout = vptr->l / (1 << FILTER_STATE_FRACTION_BITS);
 				const int64_t left = (fout * (uint64_t(vptr->l_volume) * uint64_t(vptr->env_volume))) >> 24;
 				const int64_t right = (fout * (uint64_t(vptr->r_volume) * uint64_t(vptr->env_volume))) >> 24;
 				stream.add_int(0, j, left, 32768);
@@ -435,8 +441,8 @@ uint16_t l7a1045_sound_device::voiceregs_r(offs_t offset)
 
 	case L6028_Filter_Env:
 		m_regs[L6028_Filter_Env][m_cur_channel] &= 0xffff'0000'ffff;
-		m_regs[L6028_Filter_Env][m_cur_channel] |= (uint64_t(vptr->flt_freq) << 16);
-		LOGMASKED(LOG_READBACK_FILTER, "ch %d read filter cutoff %x => %012llx\n", m_cur_channel, vptr->flt_freq, m_regs[L6028_Filter_Env][m_cur_channel]);
+		m_regs[L6028_Filter_Env][m_cur_channel] |= (uint64_t(u16(vptr->flt_freq >> FILTER_COEFFICIENT_FRACTION_BITS)) << 16);
+		LOGMASKED(LOG_READBACK_FILTER, "ch %d read filter cutoff %x => %012llx\n", m_cur_channel, u16(vptr->flt_freq >> FILTER_COEFFICIENT_FRACTION_BITS), m_regs[L6028_Filter_Env][m_cur_channel]);
 		break;
 	}
 
@@ -466,7 +472,6 @@ void l7a1045_sound_device::voiceregs_w(offs_t offset, uint16_t data)
 			vptr->pos = 0;
 			vptr->frac = 0;
 			// clear the filter state too
-			vptr->flt_pos = 0;
 			vptr->l = vptr->b = 0;
 
 			if (offset == 2)
@@ -512,17 +517,16 @@ void l7a1045_sound_device::voiceregs_w(offs_t offset, uint16_t data)
 
 		// reg 5 = starting lowpass cutoff frequency
 		case L6028_Filter_Env:
-			if (vptr->flt_pos == 0)
-			{
-				vptr->flt_freq = (m_regs[L6028_Filter_Env][m_cur_channel] & 0xffff'0000) >> 16;
-			}
+			vptr->flt_freq = ((((m_regs[L6028_Filter_Env][m_cur_channel] & 0xffff'0000) >> 16) << 1) | 1)
+					<< FILTER_COEFFICIENT_FRACTION_BITS;
 			break;
 
 		// reg 6 = lowpass cutoff target, resonance, and step rate
 		case L6028_Filter_Env_Target:
-			vptr->flt_target = (m_regs[L6028_Filter_Env_Target][m_cur_channel] & 0xfff0'0000) >> 16;
+			vptr->flt_target = ((m_regs[L6028_Filter_Env_Target][m_cur_channel] & 0xfff0'0000) >> 16)
+					<< FILTER_COEFFICIENT_FRACTION_BITS;
 			vptr->flt_resonance = (m_regs[L6028_Filter_Env_Target][m_cur_channel] & 0x000f'0000) >> 16;
-			vptr->flt_step = m_regs[6][m_cur_channel] & 0xffff;
+			vptr->flt_step = s16(m_regs[6][m_cur_channel] & 0xffff);
 			break;
 
 		// voice main volume plus effects routing
