@@ -63,10 +63,10 @@ private:
 		uint32_t frac = 0;
 		uint16_t l_volume = 0;
 		uint16_t r_volume = 0;
-		uint16_t env_volume = 0;
-		uint16_t env_target = 0;
-		uint16_t env_step = 0;
-		uint32_t env_pos = 0;
+		int32_t env_volume = 0;
+		int32_t env_target = 0;
+		int16_t env_step = 0;
+		uint8_t env_keep_active = 0;
 		uint16_t flt_freq = 0;
 		uint16_t flt_target = 0;
 		uint16_t flt_step = 0;
