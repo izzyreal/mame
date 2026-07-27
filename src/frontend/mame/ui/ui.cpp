@@ -738,6 +738,7 @@ void mame_ui_manager::display_startup_screens(bool first_time)
 		switch (state)
 		{
 		case 0:
+			show_gameinfo = false;
 			if (show_gameinfo)
 				warning_text = machine_info().game_info_string();
 			if (!warning_text.empty())
@@ -748,6 +749,7 @@ void mame_ui_manager::display_startup_screens(bool first_time)
 			break;
 
 		case 1:
+			show_warnings = false;
 			if (show_warnings)
 			{
 				bool need_warning = machine_info().has_warnings();

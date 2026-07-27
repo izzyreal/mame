@@ -110,6 +110,7 @@ public:
 	void init_mpc2000();
 
 	DECLARE_INPUT_CHANGED_MEMBER(variation_changed);
+	DECLARE_INPUT_CHANGED_MEMBER(dataentry_step_changed);
 
 private:
 	required_device<v53a_device> m_maincpu;
@@ -375,6 +376,14 @@ INPUT_CHANGED_MEMBER(mpc2000_state::variation_changed)
 	if (!oldval && newval)
 	{
 		m_variation_slider = newval;
+	}
+}
+
+INPUT_CHANGED_MEMBER(mpc2000_state::dataentry_step_changed)
+{
+	if (!oldval && newval)
+	{
+		m_count_dial += param ? 1 : -1;
 	}
 }
 
@@ -836,6 +845,10 @@ static INPUT_PORTS_START( mpc2000 )
 
 	PORT_START("DATAENTRY")
 	PORT_BIT( 0xff, 0x00, IPT_DIAL) PORT_SENSITIVITY(100) PORT_KEYDELTA(0) PORT_CODE_DEC(KEYCODE_F14) PORT_CODE_INC(KEYCODE_F15)
+
+	PORT_START("DATAENTRYSTEP")
+	PORT_BIT(0x01, IP_ACTIVE_HIGH, IPT_KEYBOARD) PORT_NAME("Data Wheel -1") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(mpc2000_state::dataentry_step_changed), 0)
+	PORT_BIT(0x02, IP_ACTIVE_HIGH, IPT_KEYBOARD) PORT_NAME("Data Wheel +1") PORT_CHANGED_MEMBER(DEVICE_SELF, FUNC(mpc2000_state::dataentry_step_changed), 1)
 INPUT_PORTS_END
 
 ROM_START( mpc2000xl )

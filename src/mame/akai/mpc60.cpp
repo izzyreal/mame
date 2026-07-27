@@ -75,6 +75,7 @@ public:
 		, m_midiclock(*this, "midiclock")
 		, m_loled(*this, "loledlatch")
 		, m_hiled(*this, "hiledlatch")
+		, m_panel_rxd(1)
 		, m_keys(*this, "Y%u", 0)
 		, m_drums(*this, "PB%u", 0)
 		, m_dataentry(*this, "DATAENTRY")
@@ -104,6 +105,8 @@ private:
 	u8 nvram_r(offs_t offset);
 	void nvram_w(offs_t offset, u8 data);
 	void fdc_tc_w(u8 data);
+	void panel_serial_w(int state) { m_panel_rxd = state; }
+	int panel_serial_r() { return m_panel_rxd; }
 
 	static void floppies(device_slot_interface &device);
 
@@ -129,7 +132,6 @@ private:
 	void ppi_pc_w(uint8_t data);
 
 	TIMER_DEVICE_CALLBACK_MEMBER(dial_timer_tick);
-
 	required_device<upd7810_device> m_panelcpu;
 	required_device<l4003_sound_device> m_dsp;
 	required_device<upd72065_device> m_fdc;
@@ -138,12 +140,12 @@ private:
 	required_device_array<mb89371_device, 2> m_sio;
 	required_device<clock_device> m_midiclock;
 	required_device<hc259_device> m_loled, m_hiled;
+	int m_panel_rxd;
 	required_ioport_array<8> m_keys;
 	required_ioport_array<4> m_drums;
 	required_ioport m_dataentry;
 
 	std::unique_ptr<u8[]> m_nvram_data;
-
 	uint8_t m_key_scan_row, m_drum_scan_row, m_variation_slider;
 	int m_last_dial, m_count_dial, m_quadrature_phase;
 
@@ -207,7 +209,9 @@ void mpc60_state::fdc_tc_w(u8 data)
 
 void mpc60_state::mem_map(address_map &map)
 {
-	map(0x00000, 0x7ffff).ram();    // 4x 81C4256 256Kx4 DRAM
+	// v1.12 touches work areas above 0x80000 before LCD init; keep this broad
+	// while narrowing down the original hardware split.
+	map(0x00000, 0xbefff).ram();
 	map(0xbf000, 0xbffff).rw(FUNC(mpc60_state::nvram_r), FUNC(mpc60_state::nvram_w)).umask16(0x00ff);
 	map(0xc0000, 0xfffff).rom().region("program", 0);
 }
@@ -568,7 +572,6 @@ void mpc60_state::mpc60(machine_config &config)
 	I80186(config, m_maincpu, 20_MHz_XTAL); // MBL80186-10
 	m_maincpu->set_addrmap(AS_PROGRAM, &mpc60_state::mem_map);
 	m_maincpu->set_addrmap(AS_IO, &mpc60_state::io_map);
-
 	CLOCK(config, "tmrck", 20_MHz_XTAL / 10).signal_handler().set(m_maincpu, FUNC(i80186_cpu_device::tmrin1_w)); // CPUCK output divided by 74HC390
 
 	NVRAM(config, "nvram", nvram_device::DEFAULT_ALL_0); // CXK5816PN-15L + CL2020 battery
@@ -576,6 +579,7 @@ void mpc60_state::mpc60(machine_config &config)
 	UPD78C11(config, m_panelcpu, 12_MHz_XTAL);
 	m_panelcpu->set_addrmap(AS_PROGRAM, &mpc60_state::panel_map);
 	m_panelcpu->txd_func().set(m_sio[0], FUNC(mb89371_device::write_rxd<0>));
+	m_panelcpu->rxd_func().set(FUNC(mpc60_state::panel_serial_r));
 	m_panelcpu->pa_in_cb().set(FUNC(mpc60_state::subcpu_pa_r));
 	m_panelcpu->pb_in_cb().set(FUNC(mpc60_state::subcpu_pb_r));
 	m_panelcpu->pb_out_cb().set(FUNC(mpc60_state::subcpu_pb_w));
@@ -620,7 +624,8 @@ void mpc60_state::mpc60(machine_config &config)
 	m_sio[0]->rxrdy_handler<0>().set("rxrdy", FUNC(input_merger_device::in_w<0>));
 	m_sio[0]->txrdy_handler<0>().set("txrdy", FUNC(input_merger_device::in_w<0>));
 	m_sio[0]->txrdy_handler<1>().set("txrdy", FUNC(input_merger_device::in_w<1>));
-	m_sio[0]->txd_handler<0>().set("mdout3", FUNC(midi_port_device::write_txd));
+	m_sio[0]->txd_handler<0>().set(FUNC(mpc60_state::panel_serial_w));
+	m_sio[0]->txd_handler<0>().append("mdout3", FUNC(midi_port_device::write_txd));
 	m_sio[0]->txd_handler<1>().set("mdout4", FUNC(midi_port_device::write_txd));
 
 	// IC8 - Rx is MIDI in 1 & 2, Tx is MIDI out 1 & 2
@@ -680,7 +685,6 @@ void mpc60_state::mpc60(machine_config &config)
 	m_hiled->q_out_cb<7>().set_output("led15"); // record
 
 	TIMER(config, "dialtimer").configure_periodic(FUNC(mpc60_state::dial_timer_tick), attotime::from_hz(60.0));
-
 	// MIDI rate of 31250 Hz times 16
 	CLOCK(config, m_midiclock, 500_kHz_XTAL);
 	m_midiclock->signal_handler().set(m_sio[0], FUNC(mb89371_device::write_rxc<0>));
@@ -729,6 +733,18 @@ ROM_START(mpc60)
 	ROMX_LOAD("mpc60_v1-12_1.ic4", 0x20000, 0x10000, CRC(f202dbb1) SHA1(6fd82224a99b52b6c414b88d5c920abda32ffa32), ROM_BIOS(1) | ROM_SKIP(1))
 	ROMX_LOAD("mpc60_v1-12_3.ic5", 0x20001, 0x10000, CRC(ba5a1640) SHA1(1f9f49c49a3682b9a44d614ac411a7c043df399e), ROM_BIOS(1) | ROM_SKIP(1))
 
+	ROM_SYSTEM_BIOS(2, "v315", "v3.15")
+	ROMX_LOAD("mpc60_vimana_315_2.bin", 0x00000, 0x10000, CRC(85797e9d) SHA1(fcc090cbea07506acd893a55f26a735eac18bd99), ROM_BIOS(2) | ROM_SKIP(1))
+	ROMX_LOAD("mpc60_vimana_315_4.bin", 0x00001, 0x10000, CRC(d32ae74a) SHA1(7545f1fc400f41f4f20e28663be5bbc0b7622f1f), ROM_BIOS(2) | ROM_SKIP(1))
+	ROMX_LOAD("mpc60_vimana_315_1.bin", 0x20000, 0x10000, CRC(7143089a) SHA1(dd3bee5af72e0fe9ca08dd65aa9c90f61739a181), ROM_BIOS(2) | ROM_SKIP(1))
+	ROMX_LOAD("mpc60_vimana_315_3.bin", 0x20001, 0x10000, CRC(fcf8e1ed) SHA1(aba129a8bbf6e2de1ad862afeb3731d42a324519), ROM_BIOS(2) | ROM_SKIP(1))
+
+	ROM_SYSTEM_BIOS(3, "v112fix", "v1.12 (IC2 startup repair)")
+	ROMX_LOAD("mpc60_v1-12_2_fixed.ic2", 0x00000, 0x10000, CRC(f67847f3) SHA1(1dcf046d0862ba964be1386f2ea9a90f5f60d1b3), ROM_BIOS(3) | ROM_SKIP(1))
+	ROMX_LOAD("mpc60_v1-12_4.ic3", 0x00001, 0x10000, CRC(9725d193) SHA1(6efda3d6760b3951c5036108106d446f6e128c59), ROM_BIOS(3) | ROM_SKIP(1))
+	ROMX_LOAD("mpc60_v1-12_1.ic4", 0x20000, 0x10000, CRC(f202dbb1) SHA1(6fd82224a99b52b6c414b88d5c920abda32ffa32), ROM_BIOS(3) | ROM_SKIP(1))
+	ROMX_LOAD("mpc60_v1-12_3.ic5", 0x20001, 0x10000, CRC(ba5a1640) SHA1(1f9f49c49a3682b9a44d614ac411a7c043df399e), ROM_BIOS(3) | ROM_SKIP(1))
+
 	ROM_REGION16_LE(0x10000, "waves", 0)
 	ROM_LOAD16_BYTE("mpc60_voice_1_v1-0.ic17", 0x00000, 0x08000, CRC(b8fdfe3e) SHA1(c2f0e1d8813d4178d2f883a3f3e461e036b56229)) // lowest nibble is unused
 	ROM_LOAD16_BYTE("mpc60_voice_2_v1-0.ic18", 0x00001, 0x08000, CRC(42f8e0a6) SHA1(a22dbefb9dafbb0c4095fd0bf4e63e67b5ec3b95))
@@ -759,6 +775,12 @@ ROM_START(mpc60scsi)
 	ROMX_LOAD("mpc60_v1-12_4.ic3", 0x00001, 0x10000, CRC(9725d193) SHA1(6efda3d6760b3951c5036108106d446f6e128c59), ROM_BIOS(2) | ROM_SKIP(1))
 	ROMX_LOAD("mpc60_v1-12_1.ic4", 0x20000, 0x10000, CRC(f202dbb1) SHA1(6fd82224a99b52b6c414b88d5c920abda32ffa32), ROM_BIOS(2) | ROM_SKIP(1))
 	ROMX_LOAD("mpc60_v1-12_3.ic5", 0x20001, 0x10000, CRC(ba5a1640) SHA1(1f9f49c49a3682b9a44d614ac411a7c043df399e), ROM_BIOS(2) | ROM_SKIP(1))
+
+	ROM_SYSTEM_BIOS(3, "v112fix", "v1.12 (IC2 startup repair)")
+	ROMX_LOAD("mpc60_v1-12_2_fixed.ic2", 0x00000, 0x10000, CRC(f67847f3) SHA1(1dcf046d0862ba964be1386f2ea9a90f5f60d1b3), ROM_BIOS(3) | ROM_SKIP(1))
+	ROMX_LOAD("mpc60_v1-12_4.ic3", 0x00001, 0x10000, CRC(9725d193) SHA1(6efda3d6760b3951c5036108106d446f6e128c59), ROM_BIOS(3) | ROM_SKIP(1))
+	ROMX_LOAD("mpc60_v1-12_1.ic4", 0x20000, 0x10000, CRC(f202dbb1) SHA1(6fd82224a99b52b6c414b88d5c920abda32ffa32), ROM_BIOS(3) | ROM_SKIP(1))
+	ROMX_LOAD("mpc60_v1-12_3.ic5", 0x20001, 0x10000, CRC(ba5a1640) SHA1(1f9f49c49a3682b9a44d614ac411a7c043df399e), ROM_BIOS(3) | ROM_SKIP(1))
 
 	ROM_REGION16_LE(0x10000, "waves", 0)
 	ROM_LOAD16_BYTE("mpc60_voice_1_v1-0.ic17", 0x00000, 0x08000, CRC(b8fdfe3e) SHA1(c2f0e1d8813d4178d2f883a3f3e461e036b56229)) // lowest nibble is unused
